@@ -1,29 +1,31 @@
 package com.bonebot;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
-import net.minecraft.client.network.ClientPlayerEntity;
-import net.minecraft.client.option.KeyBinding;
-import net.minecraft.client.util.InputUtil;
-import net.minecraft.item.Item;
-import net.minecraft.item.ItemStack;
-import net.minecraft.item.Items;
-import net.minecraft.item.tooltip.TooltipType;
-import net.minecraft.screen.ScreenHandler;
-import net.minecraft.screen.slot.SlotActionType;
-import net.minecraft.text.Text;
-import net.minecraft.util.Identifier;
-import org.lwjgl.glfw.GLFW;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.inventory.ContainerScreen;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.TooltipFlag;
 
+import java.lang.reflect.Field;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * BoneBot (Minecraft 1.21.11): ON/OFF key (default R).
- * Loop: /shop -> Mob Drops -> Bone -> Chest -> "Buy 36 stacks" -> /orders bone -> best order >= MIN_PRICE
+ * BoneBot (Minecraft 26.2): ON/OFF key (default R).
+ * Loop: /shop -> Mob Drops -> buy Bone until inventory full -> /orders -> pick order with price >= MIN_PRICE
  *       -> Deliver Items (shift-click bones) -> close -> Confirm Delivery -> click Confirm -> repeat.
  */
 public class BoneBot implements ClientModInitializer {
@@ -31,148 +33,167 @@ public class BoneBot implements ClientModInitializer {
 	static final double MIN_PRICE = 150;     // only orders paying >= this per bone
 	static final int ACTION_DELAY = 4;       // ticks between actions (20 ticks = 1 sec)
 	static final int RETRY_DELAY = 100;      // wait when no matching order is found
+	static final int BUYS_PER_ACTION = 2;    // (unused now)
+	static final boolean PICK_MODE = true;   // true: YOU pick the order by hovering; false: auto pick any order >= MIN_PRICE
+	static final int HOVER_TICKS = 30;       // hover ~1.5 sec over an order to select it
 	// ------------------
 
 	// matches "Item: 500Kx Bone" but NOT "Bone Block" / "Bone Meal"
 	static final Pattern ITEM_BONE = Pattern.compile("Item:[^\\n]*\\bBone\\b(?!\\s*(?:Block|Meal))", Pattern.CASE_INSENSITIVE);
+	static final Pattern OWNER = Pattern.compile("([A-Za-z0-9_]{1,24})['\u2019]s Order");
 	static final Pattern PRICE = Pattern.compile("\\$\\s*([\\d.,]+)\\s*([kKmMbB]?)\\s*each");
 
-	private KeyBinding toggleKey;
+	private KeyMapping toggleKey;
 	private boolean enabled = false;
 	private int delay = 0;
 	private int noScreenTicks = 0;
 	private boolean stuckWithBones = false;
 	private int pageHops = 0;
+	private KeyMapping clearKey;
+	private String targetOwner = null;
+	private int hoverSlot = -1, hoverTicks = 0;
+	private boolean told = false, pickBroken = false;
 
 	@Override
 	public void onInitializeClient() {
-		KeyBinding.Category category = KeyBinding.Category.create(Identifier.of("bonebot", "main"));
-		toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-			"key.bonebot.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, category));
+		KeyMapping.Category category = KeyMapping.Category.register(
+			Identifier.fromNamespaceAndPath("bonebot", "main"));
+		toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+			"key.bonebot.toggle", InputConstants.Type.KEYSYM, InputConstants.KEY_R, category));
+		clearKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+			"key.bonebot.clear", InputConstants.Type.KEYSYM, InputConstants.KEY_T, category));
 		ClientTickEvents.END_CLIENT_TICK.register(this::tick);
 	}
 
-	private void say(MinecraftClient c, String msg) {
-		if (c.player != null) c.player.sendMessage(Text.literal("[BoneBot] " + msg), false);
+	private void say(Minecraft c, String msg) {
+		if (c.player != null) c.player.sendSystemMessage(Component.literal("[BoneBot] " + msg));
 	}
 
-	private void tick(MinecraftClient c) {
-		while (toggleKey.wasPressed()) {
+	private void tick(Minecraft c) {
+		while (toggleKey.consumeClick()) {
 			enabled = !enabled;
 			delay = 0;
 			say(c, enabled ? "ON" : "OFF");
 		}
-		if (!enabled || c.player == null || c.interactionManager == null) return;
+		while (clearKey.consumeClick()) {
+			targetOwner = null; told = false; hoverSlot = -1; hoverTicks = 0;
+			say(c, "Target cleared - pick a new order");
+		}
+		if (!enabled || c.player == null || c.gameMode == null) return;
 		if (delay > 0) { delay--; return; }
 
-		ClientPlayerEntity p = c.player;
+		LocalPlayer p = c.player;
 
-		if (c.currentScreen instanceof GenericContainerScreen screen) {
+		if (c.gui.screen() instanceof ContainerScreen screen) {
 			noScreenTicks = 0;
 			String title = screen.getTitle().getString();
-			ScreenHandler h = screen.getScreenHandler();
+			AbstractContainerMenu h = screen.getMenu();
 			int containerSize = h.slots.size() - 36; // minus player inventory (27 + 9)
 
 			boolean buyScreen = title.contains("Buy stacks") || title.contains("Buying") || title.contains("Mob Drops");
 			if (buyScreen && inventoryFull(p)) {
-				stuckWithBones = true; p.closeHandledScreen(); delay = ACTION_DELAY; return;
+				stuckWithBones = true; p.closeContainer(); delay = ACTION_DELAY; return;
 			}
 			if (title.contains("Buy stacks")) {
-				int s = findBiggestStackOption(h, containerSize); // "Buy 36 stacks"
-				if (s >= 0) click(c, h, s, SlotActionType.PICKUP);
+				// pick the biggest "Buy N stacks" option (video: "Buy 36 stacks")
+				int s = findBiggestStackOption(h, containerSize);
+				if (s >= 0) c.gameMode.handleContainerInput(h.containerId, s, 0, ContainerInput.PICKUP, p);
 				delay = ACTION_DELAY * 2;
 			} else if (title.contains("Buying")) {
-				int s = findByItem(h, containerSize, Items.CHEST); // chest icon next to the bone
+				// the chest icon next to the bone opens the "Buy stacks" menu
+				int s = findByItem(h, containerSize, Items.CHEST);
 				if (s < 0) s = findByName(h, containerSize, "stack");
-				if (s >= 0) click(c, h, s, SlotActionType.PICKUP);
+				if (s >= 0) c.gameMode.handleContainerInput(h.containerId, s, 0, ContainerInput.PICKUP, p);
 				delay = ACTION_DELAY * 2;
 			} else if (title.contains("Mob Drops")) {
 				int s = findByItem(h, containerSize, Items.BONE);
-				if (s >= 0) click(c, h, s, SlotActionType.PICKUP);
+				if (s >= 0) c.gameMode.handleContainerInput(h.containerId, s, 0, ContainerInput.PICKUP, p);
 				delay = ACTION_DELAY * 2;
 			} else if (title.contains("Deliver Items")) {
 				int moved = 0;
 				for (int i = containerSize; i < h.slots.size() && moved < 3; i++) {
-					if (h.getSlot(i).getStack().isOf(Items.BONE)) {
-						click(c, h, i, SlotActionType.QUICK_MOVE);
+					if (h.getSlot(i).getItem().is(Items.BONE)) {
+						c.gameMode.handleContainerInput(h.containerId, i, 0, ContainerInput.QUICK_MOVE, p);
 						moved++;
 					}
 				}
-				if (moved == 0) { stuckWithBones = false; p.closeHandledScreen(); } // server then opens "Confirm Delivery"
+				if (moved == 0) { stuckWithBones = false; p.closeContainer(); } // server then opens "Confirm Delivery"
 				delay = ACTION_DELAY;
 			} else if (title.contains("Confirm Delivery")) {
 				int s = findByName(h, containerSize, "confirm");
-				if (s >= 0) click(c, h, s, SlotActionType.PICKUP);
+				if (s >= 0) c.gameMode.handleContainerInput(h.containerId, s, 0, ContainerInput.PICKUP, p);
 				delay = ACTION_DELAY * 2;
 			} else if (title.contains("Orders")) {
-				int s = findGoodOrder(c, h, containerSize);
+				if (PICK_MODE && !pickBroken && targetOwner == null) {
+					pickByHover(c, screen, h, containerSize);
+					if (targetOwner == null) return; // keep waiting for the player to hover an order
+				}
+				int s = (targetOwner != null)
+					? findOrderByOwner(c, h, containerSize, targetOwner)
+					: findGoodOrder(c, h, containerSize);
 				if (s >= 0) {
 					pageHops = 0;
-					click(c, h, s, SlotActionType.PICKUP);
+					c.gameMode.handleContainerInput(h.containerId, s, 0, ContainerInput.PICKUP, p);
 					delay = ACTION_DELAY * 2;
 				} else {
 					int nx = (pageHops < 3) ? findByName(h, containerSize, "next") : -1;
 					if (nx >= 0) {
 						pageHops++;
-						click(c, h, nx, SlotActionType.PICKUP);
+						c.gameMode.handleContainerInput(h.containerId, nx, 0, ContainerInput.PICKUP, p);
 						delay = ACTION_DELAY * 3;
 					} else {
 						pageHops = 0;
 						int rf = findByName(h, containerSize, "refresh");
 						if (rf >= 0) {
-							click(c, h, rf, SlotActionType.PICKUP);
+							c.gameMode.handleContainerInput(h.containerId, rf, 0, ContainerInput.PICKUP, p);
 							delay = RETRY_DELAY / 2;
 						} else {
-							p.closeHandledScreen();
+							p.closeContainer();
 							delay = RETRY_DELAY;
 						}
 					}
 				}
 			} else if (title.contains("Shop")) {
 				int s = findByName(h, containerSize, "mob drops");
-				if (s >= 0) click(c, h, s, SlotActionType.PICKUP);
+				if (s >= 0) c.gameMode.handleContainerInput(h.containerId, s, 0, ContainerInput.PICKUP, p);
 				delay = ACTION_DELAY * 2;
 			}
 			return;
 		}
 
 		// no GUI open: decide what to do next
-		if (c.currentScreen != null) return;
+		if (c.gui.screen() != null) return;
 		if (++noScreenTicks < ACTION_DELAY) return;
 		noScreenTicks = 0;
 		if (inventoryFull(p) || (stuckWithBones && countBones(p) > 0)) {
-			p.networkHandler.sendChatCommand("orders bone");
+			p.connection.sendCommand("orders bone");
 		} else {
-			p.networkHandler.sendChatCommand("shop");
+			p.connection.sendCommand("shop");
 		}
 		delay = ACTION_DELAY * 3;
 	}
 
-	private void click(MinecraftClient c, ScreenHandler h, int slot, SlotActionType type) {
-		c.interactionManager.clickSlot(h.syncId, slot, 0, type, c.player);
+	private boolean inventoryFull(LocalPlayer p) {
+		return p.getInventory().getFreeSlot() == -1;
 	}
 
-	private boolean inventoryFull(ClientPlayerEntity p) {
-		return p.getInventory().getEmptySlot() == -1;
-	}
-
-	private int countBones(ClientPlayerEntity p) {
+	private int countBones(LocalPlayer p) {
 		int n = 0;
 		for (int i = 0; i < 36; i++) {
-			ItemStack st = p.getInventory().getStack(i);
-			if (st.isOf(Items.BONE)) n += st.getCount();
+			ItemStack st = p.getInventory().getItem(i);
+			if (st.is(Items.BONE)) n += st.getCount();
 		}
 		return n;
 	}
 
 	/** Finds the "Buy N stacks" slot with the largest N. */
-	private int findBiggestStackOption(ScreenHandler h, int size) {
+	private int findBiggestStackOption(AbstractContainerMenu h, int size) {
 		Pattern pt = Pattern.compile("(\\d+)\\s*stack", Pattern.CASE_INSENSITIVE);
 		int best = -1, bestN = -1;
 		for (int i = 0; i < size; i++) {
-			ItemStack st = h.getSlot(i).getStack();
+			ItemStack st = h.getSlot(i).getItem();
 			if (st.isEmpty()) continue;
-			Matcher m = pt.matcher(st.getName().getString());
+			Matcher m = pt.matcher(st.getHoverName().getString());
 			if (m.find()) {
 				int n = Integer.parseInt(m.group(1));
 				if (n > bestN) { bestN = n; best = i; }
@@ -181,27 +202,76 @@ public class BoneBot implements ClientModInitializer {
 		return best;
 	}
 
-	private int findByItem(ScreenHandler h, int size, Item item) {
-		for (int i = 0; i < size; i++) if (h.getSlot(i).getStack().isOf(item)) return i;
+	private int findByItem(AbstractContainerMenu h, int size, Item item) {
+		for (int i = 0; i < size; i++) if (h.getSlot(i).getItem().is(item)) return i;
 		return -1;
 	}
 
-	private int findByName(ScreenHandler h, int size, String needle) {
+	private int findByName(AbstractContainerMenu h, int size, String needle) {
 		for (int i = 0; i < size; i++) {
-			ItemStack st = h.getSlot(i).getStack();
-			if (!st.isEmpty() && st.getName().getString().toLowerCase().contains(needle)) return i;
+			ItemStack st = h.getSlot(i).getItem();
+			if (!st.isEmpty() && st.getHoverName().getString().toLowerCase().contains(needle)) return i;
 		}
 		return -1;
 	}
 
-	/** Finds the best Bone order (highest price) that is >= MIN_PRICE. Ignores Bone Block / Bone Meal. */
-	private int findGoodOrder(MinecraftClient c, ScreenHandler h, int size) {
+	private Slot hoveredSlot(AbstractContainerScreen<?> screen) {
+		try {
+			Field f = AbstractContainerScreen.class.getDeclaredField("hoveredSlot");
+			f.setAccessible(true);
+			return (Slot) f.get(screen);
+		} catch (Throwable t) {
+			pickBroken = true;
+			return null;
+		}
+	}
+
+	private String tooltipText(Minecraft c, ItemStack st) {
+		StringBuilder sb = new StringBuilder();
+		for (Component t : st.getTooltipLines(Item.TooltipContext.EMPTY, c.player, TooltipFlag.NORMAL))
+			sb.append(t.getString()).append('\n');
+		return sb.toString();
+	}
+
+	/** Player hovers an order for ~1.5 sec -> it becomes the target. */
+	private void pickByHover(Minecraft c, ContainerScreen screen, AbstractContainerMenu h, int size) {
+		if (!told) { say(c, "Hover your mouse on the Bone order you want (1.5 sec)"); told = true; }
+		Slot hs = hoveredSlot(screen);
+		if (pickBroken) { say(c, "Hover pick not available, using auto $" + (long) MIN_PRICE + "+"); return; }
+		int idx = (hs == null) ? -1 : h.slots.indexOf(hs);
+		if (idx < 0 || idx >= size || !hs.getItem().is(Items.BONE)) { hoverSlot = -1; hoverTicks = 0; return; }
+		if (idx != hoverSlot) { hoverSlot = idx; hoverTicks = 0; return; }
+		if (++hoverTicks < HOVER_TICKS) return;
+		String all = tooltipText(c, hs.getItem());
+		Matcher o = OWNER.matcher(all);
+		if (!ITEM_BONE.matcher(all).find() || !o.find()) { hoverTicks = 0; return; }
+		targetOwner = o.group(1);
+		Matcher pm = PRICE.matcher(all);
+		String price = pm.find() ? pm.group(1) + pm.group(2) : "?";
+		say(c, "Target: " + targetOwner + " ($" + price + " each). Press T to choose another.");
+	}
+
+	/** Finds the Bone order made by this player. */
+	private int findOrderByOwner(Minecraft c, AbstractContainerMenu h, int size, String owner) {
+		for (int i = 0; i < size; i++) {
+			ItemStack st = h.getSlot(i).getItem();
+			if (st.isEmpty() || !st.is(Items.BONE)) continue;
+			String all = tooltipText(c, st);
+			if (!ITEM_BONE.matcher(all).find()) continue;
+			Matcher o = OWNER.matcher(all);
+			if (o.find() && o.group(1).equalsIgnoreCase(owner)) return i;
+		}
+		return -1;
+	}
+
+	/** Finds the best order (highest price) that is >= MIN_PRICE and is for Bone. */
+	private int findGoodOrder(Minecraft c, AbstractContainerMenu h, int size) {
 		int best = -1; double bestPrice = -1;
 		for (int i = 0; i < size; i++) {
-			ItemStack st = h.getSlot(i).getStack();
-			if (st.isEmpty() || !st.isOf(Items.BONE)) continue; // icon must be a real bone
+			ItemStack st = h.getSlot(i).getItem();
+			if (st.isEmpty() || !st.is(Items.BONE)) continue; // icon must be a real bone (not Bone Block)
 			StringBuilder sb = new StringBuilder();
-			for (Text t : st.getTooltip(Item.TooltipContext.DEFAULT, c.player, TooltipType.BASIC))
+			for (Component t : st.getTooltipLines(Item.TooltipContext.EMPTY, c.player, TooltipFlag.NORMAL))
 				sb.append(t.getString()).append('\n');
 			String all = sb.toString();
 			if (!ITEM_BONE.matcher(all).find()) continue;
